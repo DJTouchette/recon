@@ -33,6 +33,14 @@ type Recon struct {
 	cochange    *gitpkg.CoChange
 	isGit       bool
 
+	// facts are what deps was resolved from. Loaded on demand; nil means they
+	// are only in the store.
+	facts map[string]index.ImportFacts
+	// deletedDeps and deletedTests are deps and tests with the files named to
+	// IncludeDeleted put back.
+	deletedDeps  *index.DepGraph
+	deletedTests *index.TestMap
+
 	// lastTestStatus records why the most recent Tests() call returned what it
 	// did, so the CLI can say "no mapping rules for this file type" instead of
 	// "no test files found" — a false negative dressed as a fact.
@@ -513,7 +521,8 @@ func (r *Recon) Tests(path string, maxResults int) ([]TestFile, error) {
 	}
 	path = filepath.Clean(path)
 
-	testPaths, status := r.tests.LookupTests(path)
+	testPaths, status := r.testsFor(path).LookupTests(path)
+	testPaths = r.present(testPaths)
 
 	// Asked about a test file, answer with what it covers. LookupSource has
 	// always known this; nothing called it, so pointing at a test returned
@@ -722,7 +731,11 @@ func (r *Recon) ImportedBy(path string) []string {
 	if r.deps == nil {
 		return nil
 	}
-	return r.deps.ImportedBy(filepath.Clean(path))
+	path = filepath.Clean(path)
+	if deps := r.depsFor(path); deps != r.deps {
+		return r.present(deps.ImportedBy(path))
+	}
+	return r.deps.ImportedBy(path)
 }
 
 // ImportsOf returns files imported by the given file.
@@ -782,6 +795,10 @@ func (r *Recon) RecentChanges(since string) ([]ChangeSet, error) {
 	return out, nil
 }
 
+// historyKeyMeta is the cache key naming the git history that the stored churn
+// and co-change were mined from.
+const historyKeyMeta = "history_key"
+
 // Rebuild does a full rescan from scratch and persists to cache.
 func (r *Recon) Rebuild() error {
 	// Walk the filesystem
@@ -791,10 +808,12 @@ func (r *Recon) Rebuild() error {
 	}
 
 	// Build all in-memory indexes
+	r.deletedDeps, r.deletedTests = nil, nil
 	r.idx = index.NewFileIndex(walkResult.Files)
 	// Imports before tests: the test map uses the import graph to tie a test to
 	// a subject in a project its own project does not mirror.
-	r.deps = index.NewDepGraph(r.root, r.idx)
+	r.facts = index.ScanImportFacts(r.root, r.idx.All())
+	r.deps = index.NewDepGraphFromFacts(r.root, r.idx, r.facts)
 	r.tests = index.NewTestMapWithImports(r.idx, r.deps.AllImports())
 	r.symbols = index.NewSymbolIndex(r.root, r.idx)
 	r.references = index.NewReferenceIndex(r.root, r.idx)
@@ -803,6 +822,7 @@ func (r *Recon) Rebuild() error {
 	r.nearby = index.NewNearbyIndex(index.FindNearbyConfigs(r.root, r.idx))
 	r.ownership = index.ParseCodeowners(r.root)
 
+	historyKey := gitpkg.HistoryKey(r.root)
 	if r.isGit {
 		// Mine carries a Coverage record describing what history was actually
 		// available — shallow clone, subdirectory root, window exhausted. That
@@ -819,8 +839,15 @@ func (r *Recon) Rebuild() error {
 	// Persist to SQLite
 	if r.store != nil {
 		snap := r.toSnapshot(walkResult.Files)
+		snap.ImportFacts = r.facts
 		if err := r.store.SaveSnapshot(snap); err != nil {
 			return fmt.Errorf("save snapshot: %w", err)
+		}
+		if r.cochange == nil {
+			historyKey = "" // not mined: the next refresh tries again
+		}
+		if err := r.store.SetMeta(historyKeyMeta, historyKey); err != nil {
+			return fmt.Errorf("save history key: %w", err)
 		}
 		r.saveMeta()
 	}
@@ -828,7 +855,9 @@ func (r *Recon) Rebuild() error {
 	return nil
 }
 
-// Refresh does an incremental update — walks the tree, diffs mtimes, only re-scans changed files.
+// Refresh does an incremental update: it walks the tree, diffs it against the
+// cache, and re-reads only the files that changed. The result is the same as a
+// full Rebuild of the same tree.
 func (r *Recon) Refresh() error {
 	if r.store == nil {
 		return r.Rebuild()
@@ -853,10 +882,10 @@ func (r *Recon) Refresh() error {
 	// Diff: find added, changed, removed
 	var upsert []scan.FileEntry
 	var remove []string
-	var changedSourceFiles []*scan.FileEntry
-	// References are extracted from both source and test files, so refreshing
-	// them requires tracking changed test files too.
-	var changedRefFiles []*scan.FileEntry
+	// Tests and scripts count as much as sources: a full build reads imports,
+	// symbols and references from all three.
+	var changedCode []*scan.FileEntry
+	r.facts, r.deletedDeps, r.deletedTests = nil, nil, nil
 	currentPaths := make(map[string]bool, len(walkResult.Files))
 
 	for i := range walkResult.Files {
@@ -865,11 +894,9 @@ func (r *Recon) Refresh() error {
 		sig, exists := storedSigs[f.RelPath]
 		if !exists || f.ModTime != sig.ModTime || f.Size != sig.Size {
 			upsert = append(upsert, *f)
-			if f.Class == scan.ClassSource || f.Class == scan.ClassScript {
-				changedSourceFiles = append(changedSourceFiles, f)
-			}
-			if f.Class == scan.ClassSource || f.Class == scan.ClassTest || f.Class == scan.ClassScript {
-				changedRefFiles = append(changedRefFiles, f)
+			switch f.Class {
+			case scan.ClassSource, scan.ClassTest, scan.ClassScript:
+				changedCode = append(changedCode, f)
 			}
 		}
 	}
@@ -882,84 +909,51 @@ func (r *Recon) Refresh() error {
 	// Build new file index from the current walk (always up-to-date)
 	r.idx = index.NewFileIndex(walkResult.Files)
 
-	// Update files in DB
-	if len(upsert) > 0 || len(remove) > 0 {
-		if err := r.store.UpdateFiles(upsert, remove); err != nil {
-			return r.Rebuild()
-		}
-	}
+	changed := len(upsert) > 0 || len(remove) > 0
 
-	// Re-scan imports only for changed/added source files
-	changedPaths := make([]string, 0, len(changedSourceFiles)+len(remove))
-	for _, f := range changedSourceFiles {
-		changedPaths = append(changedPaths, f.RelPath)
+	// Every file whose stored rows are out of date.
+	stalePaths := make([]string, 0, len(upsert)+len(remove))
+	for i := range upsert {
+		stalePaths = append(stalePaths, upsert[i].RelPath)
 	}
-	changedPaths = append(changedPaths, remove...)
+	stalePaths = append(stalePaths, remove...)
 
-	//
-	// Telemetry is written alongside the edges it describes. Scanning without it
-	// meant a refresh wrote new edges over old unresolved counts, so a file
-	// whose imports had started resolving cleanly kept reporting a stale caveat.
-	if len(changedSourceFiles) > 0 {
-		newImports, newStats := index.ScanFileImportsWithStats(r.root, changedSourceFiles, r.idx)
-		if err := r.store.UpdateImports(newImports, changedPaths); err != nil {
-			return r.Rebuild()
-		}
-		if err := r.store.UpdateImportStats(newStats, changedPaths); err != nil {
-			return r.Rebuild()
-		}
-	} else if len(remove) > 0 {
-		if err := r.store.UpdateImports(nil, remove); err != nil {
-			return r.Rebuild()
-		}
-		if err := r.store.UpdateImportStats(nil, remove); err != nil {
-			return r.Rebuild()
-		}
-	}
-
-	// Re-extract symbols and extras for changed/added source files
 	var newSymbols []index.Symbol
-	if len(changedSourceFiles) > 0 {
+	if changed {
+		// An edge depends on the whole tree, not just the file it starts from:
+		// adding, deleting or editing one file can change the imports of others.
+		// So changed files are re-read, but every edge is re-resolved.
+		upserted := make([]*scan.FileEntry, len(upsert))
+		for i := range upsert {
+			upserted[i] = &upsert[i]
+		}
+		if err := r.store.UpdateImportFacts(index.ScanImportFacts(r.root, upserted), stalePaths); err != nil {
+			return r.Rebuild()
+		}
+		facts, err := r.importFacts()
+		if err != nil {
+			return r.Rebuild()
+		}
+		deps := index.NewDepGraphFromFacts(r.root, r.idx, facts)
+		if err := r.store.SyncImports(deps.AllImports(), deps.AllImportStats()); err != nil {
+			return r.Rebuild()
+		}
+
 		// One pass yields both the symbols and the per-file parse record, so a
-		// file that parsed badly — or whose language has no extractor at all —
+		// file that parsed badly, or whose language has no extractor at all,
 		// still leaves a trace even though it contributes zero symbols.
 		var newParses []index.FileParse
-		newSymbols, newParses = index.ScanFileParses(r.root, changedSourceFiles)
-		if err := r.store.UpdateSymbols(newSymbols, changedPaths); err != nil {
+		newSymbols, newParses = index.ScanFileParses(r.root, changedCode)
+		if err := r.store.UpdateSymbols(newSymbols, stalePaths); err != nil {
 			return r.Rebuild()
 		}
-		if err := r.store.UpdateFileParses(newParses, changedPaths); err != nil {
+		if err := r.store.UpdateFileParses(newParses, stalePaths); err != nil {
 			return r.Rebuild()
 		}
-		newExtras := index.ExtractFileExtrasForPaths(r.root, changedSourceFiles)
-		if err := r.store.UpdateFileExtras(newExtras, changedPaths); err != nil {
+		if err := r.store.UpdateFileExtras(index.ExtractFileExtrasForPaths(r.root, changedCode), stalePaths); err != nil {
 			return r.Rebuild()
 		}
-	} else if len(remove) > 0 {
-		if err := r.store.UpdateSymbols(nil, remove); err != nil {
-			return r.Rebuild()
-		}
-		if err := r.store.UpdateFileParses(nil, remove); err != nil {
-			return r.Rebuild()
-		}
-		if err := r.store.UpdateFileExtras(nil, remove); err != nil {
-			return r.Rebuild()
-		}
-	}
-
-	// Re-extract references for changed/added source+test files
-	if len(changedRefFiles) > 0 {
-		refChangedPaths := make([]string, 0, len(changedRefFiles)+len(remove))
-		for _, f := range changedRefFiles {
-			refChangedPaths = append(refChangedPaths, f.RelPath)
-		}
-		refChangedPaths = append(refChangedPaths, remove...)
-		newRefs := index.ScanFileReferences(r.root, changedRefFiles)
-		if err := r.store.UpdateReferences(newRefs, refChangedPaths); err != nil {
-			return r.Rebuild()
-		}
-	} else if len(remove) > 0 {
-		if err := r.store.UpdateReferences(nil, remove); err != nil {
+		if err := r.store.UpdateReferences(index.ScanFileReferences(r.root, changedCode), stalePaths); err != nil {
 			return r.Rebuild()
 		}
 	}
@@ -968,32 +962,57 @@ func (r *Recon) Refresh() error {
 	// files, sidecar docs from .context/*.md. ScanFileContextDocs filters out
 	// non-candidates itself; positional symbol attachment only needs symbols
 	// from the changed files, which is exactly what newSymbols holds.
-	if len(upsert) > 0 || len(remove) > 0 {
-		ctxFiles := make([]*scan.FileEntry, len(upsert))
-		ctxOrigins := make([]string, 0, len(upsert)+len(remove))
+	//
+	// Every sidecar is re-read as well, changed or not: which files a sidecar
+	// describes depends on which files sit next to it.
+	if changed {
+		ctxFiles := make([]*scan.FileEntry, 0, len(upsert))
+		ctxOrigins := append([]string(nil), stalePaths...)
 		for i := range upsert {
-			ctxFiles[i] = &upsert[i]
-			ctxOrigins = append(ctxOrigins, upsert[i].RelPath)
+			if !index.IsSidecarPath(upsert[i].RelPath) {
+				ctxFiles = append(ctxFiles, &upsert[i])
+			}
 		}
-		ctxOrigins = append(ctxOrigins, remove...)
+		for _, f := range r.idx.All() {
+			if index.IsSidecarPath(f.RelPath) {
+				ctxFiles = append(ctxFiles, f)
+				ctxOrigins = append(ctxOrigins, f.RelPath)
+			}
+		}
 		newDocs := index.ScanFileContextDocs(r.root, ctxFiles, index.NewSymbolIndexFromData(newSymbols), r.idx)
 		if err := r.store.UpdateContextDocs(newDocs, ctxOrigins); err != nil {
 			return r.Rebuild()
 		}
 	}
 
-	// Re-parse git if HEAD changed
-	storedHead, _ := r.store.GetMeta("head_sha")
-	currentHead := gitpkg.GetHEAD(r.root)
-	if r.isGit && currentHead != storedHead {
-		if cc, err := gitpkg.Mine(r.root, gitpkg.Options{}, gitpkg.CoChangeOptions{}); err == nil {
-			// Mine returns a non-nil empty CoChange where the old len(commits)>0
-			// guard left r.cochange nil, so an unreadable history now overwrites
-			// the previous churn rather than silently keeping stale numbers.
-			r.cochange = cc
-			if err := r.store.SaveCoChange(r.cochange.AllPairs(), r.cochange.AllChurn()); err != nil {
-				return r.Rebuild()
+	// Re-parse git if the visible history changed. That is not only a new HEAD:
+	// deepening a shallow clone adds history behind the same one.
+	if key := gitpkg.HistoryKey(r.root); r.isGit {
+		if stored, _ := r.store.GetMeta(historyKeyMeta); stored != key {
+			if cc, err := gitpkg.Mine(r.root, gitpkg.Options{}, gitpkg.CoChangeOptions{}); err == nil {
+				// Mine returns a non-nil empty CoChange where the old
+				// len(commits)>0 guard left r.cochange nil, so an unreadable
+				// history now overwrites the previous churn rather than silently
+				// keeping stale numbers.
+				r.cochange = cc
+				if err := r.store.SaveCoChange(r.cochange.AllPairs(), r.cochange.AllChurn()); err != nil {
+					return r.Rebuild()
+				}
+				// Only once the history is stored, so a failure is retried.
+				if err := r.store.SetMeta(historyKeyMeta, key); err != nil {
+					return r.Rebuild()
+				}
 			}
+		}
+	}
+
+	// Record the new signatures only now that everything derived from those
+	// files is stored. They are what the next refresh diffs against, so writing
+	// them first meant a process killed halfway left a cache that called itself
+	// current, with the old edges and symbols, for good.
+	if changed {
+		if err := r.store.UpdateFiles(upsert, remove); err != nil {
+			return r.Rebuild()
 		}
 	}
 
@@ -1083,7 +1102,8 @@ func (r *Recon) rebuildNoPersist() error {
 	r.idx = index.NewFileIndex(walkResult.Files)
 	// Imports before tests: the test map uses the import graph to tie a test to
 	// a subject in a project its own project does not mirror.
-	r.deps = index.NewDepGraph(r.root, r.idx)
+	r.facts = index.ScanImportFacts(r.root, r.idx.All())
+	r.deps = index.NewDepGraphFromFacts(r.root, r.idx, r.facts)
 	r.tests = index.NewTestMapWithImports(r.idx, r.deps.AllImports())
 	r.symbols = index.NewSymbolIndex(r.root, r.idx)
 	r.references = index.NewReferenceIndex(r.root, r.idx)

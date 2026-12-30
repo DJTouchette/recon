@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +22,7 @@ import (
 const (
 	cacheDir  = ".recon"
 	dbFile    = "recon.db"
-	schemaVer = 7
+	schemaVer = 8
 
 	// analysisVer identifies the *logic* that produced the cached derived data,
 	// as opposed to schemaVer, which identifies the shape of the tables holding
@@ -53,7 +55,10 @@ const (
 	//    status, symbols, import edges and references change; and the C#
 	//    grammar moved to a build that parses collection expressions, which
 	//    changes symbols for every file that uses one.
-	analysisVer = 3
+	// 4: C# const and static readonly fields became symbols, and test files'
+	//    imports and symbols, which refresh used to skip, are stored for every
+	//    file.
+	analysisVer = 4
 
 	// busyTimeoutMS is how long a writer waits for a competing writer's lock
 	// before giving up with SQLITE_BUSY. Several recon processes routinely run
@@ -83,7 +88,11 @@ type Snapshot struct {
 	// It is not derivable from Imports: a file with no edges may have had every
 	// specifier resolved to nothing (dropped edges) or none at all, and only
 	// these counts tell the two apart. Present for files with zero edges too.
-	ImportStats   map[string]index.ImportStats
+	ImportStats map[string]index.ImportStats
+	// ImportFacts is what Imports and ImportStats are resolved from. It is
+	// written here and read by GetImportFacts, not by LoadSnapshot: only a
+	// refresh that found a change needs it.
+	ImportFacts   map[string]index.ImportFacts
 	SourceToTest  map[string][]string // source → test paths
 	TestToSource  map[string]string   // test → source path
 	TestKinds     map[string]string   // test → kind
@@ -216,7 +225,7 @@ func (s *Store) Close() error {
 }
 
 // allTables lists every table the schema owns, in drop order.
-var allTables = []string{"meta", "files", "imports", "tests", "cochange", "churn", "symbols", "file_parse", "import_stats", "references_", "file_extras", "file_metrics", "nearby_configs", "codeowners", "context_docs"}
+var allTables = []string{"meta", "files", "imports", "tests", "cochange", "churn", "symbols", "file_parse", "import_stats", "import_facts", "references_", "file_extras", "file_metrics", "nearby_configs", "codeowners", "context_docs"}
 
 // dataTables is allTables minus meta — the tables a rebuild clears.
 var dataTables = allTables[1:]
@@ -372,6 +381,14 @@ CREATE TABLE import_stats (
 	-- JSON array of the bounded specifier sample (see encodeUnresolvedSpecs).
 	unresolved_specs TEXT NOT NULL DEFAULT ''
 );
+-- What each file says on its own: the specifiers it imports and the names it
+-- declares, as JSON (index.ImportFacts). The rows in imports and import_stats
+-- are derived from all of these together, so they can be re-resolved when any
+-- file appears, disappears or changes, without re-reading the others.
+CREATE TABLE import_facts (
+	rel_path TEXT PRIMARY KEY,
+	facts TEXT NOT NULL
+);
 -- Serves "which files dropped edges", the query that drives the trust warning.
 CREATE INDEX idx_import_stats_unresolved ON import_stats(unresolved);
 -- No uniqueness constraint here, deliberately: (name, file_path, line) is not
@@ -437,6 +454,11 @@ CREATE UNIQUE INDEX idx_symbols_key ON symbols(file_path, name, kind, line);
 CREATE INDEX idx_symbols_name ON symbols(name);
 CREATE INDEX idx_symbols_kind ON symbols(kind);
 CREATE INDEX idx_references_name ON references_(name);
+-- A refresh clears the old rows of every changed file. Without these each file
+-- costs a scan of the whole table, so switching branches in a big repo took
+-- minutes, longer than indexing it from nothing.
+CREATE INDEX idx_symbols_file ON symbols(file_path);
+CREATE INDEX idx_references_file ON references_(file_path);
 CREATE INDEX idx_metrics_hotspot ON file_metrics(hotspot_score);
 CREATE INDEX idx_nearby_dir ON nearby_configs(dir);
 `
@@ -614,6 +636,10 @@ func (s *Store) SaveSnapshot(snap *Snapshot) error {
 				return err
 			}
 		}
+	}
+
+	if err := upsertImportFacts(tx, snap.ImportFacts); err != nil {
+		return err
 	}
 
 	// --- References ---
@@ -1477,6 +1503,145 @@ func (s *Store) UpdateImportStats(stats map[string]index.ImportStats, removedFil
 	}
 
 	return tx.Commit()
+}
+
+func upsertImportFacts(tx *sql.Tx, facts map[string]index.ImportFacts) error {
+	if len(facts) == 0 {
+		return nil
+	}
+	stmt, err := tx.Prepare("INSERT OR REPLACE INTO import_facts (rel_path, facts) VALUES (?, ?)")
+	if err != nil {
+		return fmt.Errorf("prepare import_facts: %w", err)
+	}
+	defer stmt.Close()
+	for path, f := range facts {
+		raw, err := json.Marshal(f)
+		if err != nil {
+			return fmt.Errorf("encode import_facts for %s: %w", path, err)
+		}
+		if _, err := stmt.Exec(path, string(raw)); err != nil {
+			return fmt.Errorf("upsert import_facts %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// UpdateImportFacts drops the facts of the given files and stores the new ones.
+func (s *Store) UpdateImportFacts(facts map[string]index.ImportFacts, removedFiles []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	delStmt, err := tx.Prepare("DELETE FROM import_facts WHERE rel_path=?")
+	if err != nil {
+		return err
+	}
+	defer delStmt.Close()
+	for _, f := range removedFiles {
+		if _, err := delStmt.Exec(f); err != nil {
+			return fmt.Errorf("delete import_facts for %s: %w", f, err)
+		}
+	}
+	if err := upsertImportFacts(tx, facts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetImportFacts returns the stored facts of every file that has any. A row
+// that cannot be decoded is an error, not a file without imports: the caller
+// resolves the whole graph from this.
+func (s *Store) GetImportFacts() (map[string]index.ImportFacts, error) {
+	rows, err := s.db.Query("SELECT rel_path, facts FROM import_facts")
+	if err != nil {
+		return nil, fmt.Errorf("query import_facts: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]index.ImportFacts, 4096)
+	for rows.Next() {
+		var path string
+		var raw []byte
+		if err := rows.Scan(&path, &raw); err != nil {
+			return nil, fmt.Errorf("scan import_facts row: %w", err)
+		}
+		var f index.ImportFacts
+		if err := json.Unmarshal(raw, &f); err != nil {
+			return nil, fmt.Errorf("decode import_facts for %s: %w", path, err)
+		}
+		out[path] = f
+	}
+	return out, rows.Err()
+}
+
+// SyncImports makes the stored edges and telemetry match the given graph,
+// writing only the files that differ. A one-line edit usually changes one file's
+// edges at most, and rewriting every row on every refresh is slow in a big repo.
+func (s *Store) SyncImports(imports map[string][]string, stats map[string]index.ImportStats) error {
+	rows, err := s.db.Query("SELECT source_path, target_path FROM imports")
+	if err != nil {
+		return fmt.Errorf("query imports: %w", err)
+	}
+	defer rows.Close()
+	stored := make(map[string][]string, len(imports))
+	for rows.Next() {
+		var src, target string
+		if err := rows.Scan(&src, &target); err != nil {
+			return fmt.Errorf("scan import: %w", err)
+		}
+		stored[src] = append(stored[src], target)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("imports rows: %w", err)
+	}
+
+	changed := make(map[string][]string)
+	var gone []string
+	for src, targets := range imports {
+		have := stored[src]
+		want := slices.Clone(targets)
+		sort.Strings(have)
+		sort.Strings(want)
+		if !slices.Equal(have, want) {
+			changed[src] = targets
+		}
+	}
+	for src := range stored {
+		if _, ok := imports[src]; !ok {
+			gone = append(gone, src)
+		}
+	}
+	if len(changed) > 0 || len(gone) > 0 {
+		if err := s.UpdateImports(changed, gone); err != nil {
+			return err
+		}
+	}
+
+	storedStats, err := s.GetImportStats()
+	if err != nil {
+		return err
+	}
+	changedStats := make(map[string]index.ImportStats)
+	var goneStats []string
+	for p, st := range stats {
+		if have, ok := storedStats[p]; !ok || !sameImportStats(have, st) {
+			changedStats[p] = st
+		}
+	}
+	for p := range storedStats {
+		if _, ok := stats[p]; !ok {
+			goneStats = append(goneStats, p)
+		}
+	}
+	return s.UpdateImportStats(changedStats, goneStats)
+}
+
+func sameImportStats(a, b index.ImportStats) bool {
+	return a.Lang == b.Lang && a.Extracted == b.Extracted && a.Resolved == b.Resolved &&
+		a.External == b.External && a.Unresolved == b.Unresolved &&
+		slices.Equal(a.UnresolvedSpecs, b.UnresolvedSpecs)
 }
 
 // GetImportStats returns the stored import telemetry for every file that had

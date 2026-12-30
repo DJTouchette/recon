@@ -73,22 +73,22 @@ func NewContextDocIndex(root string, idx *FileIndex, symbols *SymbolIndex) *Cont
 	}
 	wg.Wait()
 
-	// Deterministic order regardless of goroutine scheduling.
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].File != all[j].File {
-			return all[i].File < all[j].File
-		}
-		if all[i].Line != all[j].Line {
-			return all[i].Line < all[j].Line
-		}
-		return all[i].Origin < all[j].Origin
-	})
-
 	return NewContextDocIndexFromData(all)
 }
 
 // NewContextDocIndexFromData creates a ContextDocIndex from pre-loaded data.
 func NewContextDocIndexFromData(docs []ContextDoc) *ContextDocIndex {
+	// The same order whether the docs were just extracted or read back from the
+	// cache.
+	sort.Slice(docs, func(i, j int) bool {
+		if docs[i].File != docs[j].File {
+			return docs[i].File < docs[j].File
+		}
+		if docs[i].Line != docs[j].Line {
+			return docs[i].Line < docs[j].Line
+		}
+		return docs[i].Origin < docs[j].Origin
+	})
 	ci := &ContextDocIndex{
 		byFile:   make(map[string][]ContextDoc),
 		bySymbol: make(map[string][]ContextDoc),
