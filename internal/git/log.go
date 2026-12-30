@@ -34,6 +34,8 @@ package git
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -468,6 +470,49 @@ func GetHEAD(root string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// HistoryKey identifies the history visible from root: HEAD, plus where a
+// shallow clone is cut off. Two equal keys mean the same commits.
+func HistoryKey(root string) string {
+	key := GetHEAD(root)
+	cmd := exec.Command("git", "rev-parse", "--git-path", "shallow")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return key
+	}
+	path := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	if data, err := os.ReadFile(path); err == nil {
+		sum := sha256.Sum256(data)
+		key += " shallow " + hex.EncodeToString(sum[:8])
+	}
+	return key
+}
+
+// LastContent returns what a root-relative path held when git last had it: in
+// HEAD, or just before the commit that deleted it.
+func LastContent(root, path string) ([]byte, bool) {
+	show := func(rev string) ([]byte, bool) {
+		cmd := exec.Command("git", "show", rev+":./"+path)
+		cmd.Dir = root
+		out, err := cmd.Output()
+		return out, err == nil
+	}
+	if data, ok := show("HEAD"); ok {
+		return data, true
+	}
+	cmd := exec.Command("git", "rev-list", "-1", "HEAD", "--", path)
+	cmd.Dir = root
+	out, err := cmd.Output()
+	rev := strings.TrimSpace(string(out))
+	if err != nil || rev == "" {
+		return nil, false
+	}
+	return show(rev + "^")
 }
 
 // IsGitRepo returns true if the directory is inside a git repository.

@@ -167,7 +167,10 @@ func (cc *CoChange) CoChangedWith(path string, minCount int) []CoChangePair {
 	}
 
 	sort.Slice(pairs, func(i, j int) bool {
-		return pairs[i].Count > pairs[j].Count
+		if pairs[i].Count != pairs[j].Count {
+			return pairs[i].Count > pairs[j].Count
+		}
+		return pairs[i].File < pairs[j].File
 	})
 
 	return pairs
@@ -186,7 +189,10 @@ func (cc *CoChange) Churn(topN int) []ChurnEntry {
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Commits > entries[j].Commits
+		if entries[i].Commits != entries[j].Commits {
+			return entries[i].Commits > entries[j].Commits
+		}
+		return entries[i].File < entries[j].File
 	})
 
 	if topN > 0 && len(entries) > topN {

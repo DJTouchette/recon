@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -122,61 +122,14 @@ func (t *importTally) stats() ImportStats {
 	}
 }
 
-// NewDepGraph builds a dependency graph by scanning source files for import statements.
+// NewDepGraph builds a dependency graph by scanning the tree for import
+// statements.
+//
+// Test files are scanned as well as sources: where a test project does not
+// mirror the names of what it tests, as in C#, the import graph is the only way
+// to connect the two.
 func NewDepGraph(root string, idx *FileIndex) *DepGraph {
-	dg := &DepGraph{
-		imports:    make(map[string][]string),
-		importedBy: make(map[string][]string),
-		stats:      make(map[string]ImportStats),
-	}
-
-	rc := newResolveCtx(root, idx)
-
-	// Scan both source and test files for imports.
-	// Test files need import resolution for languages like C# where
-	// test projects have non-matching names and the import graph is
-	// the only way to connect tests to source files.
-	sources := idx.ByClass(scan.ClassSource)
-	tests := idx.ByClass(scan.ClassTest)
-	scripts := idx.ByClass(scan.ClassScript)
-	allFiles := make([]*scan.FileEntry, 0, len(sources)+len(tests)+len(scripts))
-	allFiles = append(allFiles, sources...)
-	allFiles = append(allFiles, tests...)
-	allFiles = append(allFiles, scripts...)
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0)*2)
-
-	for _, f := range allFiles {
-		f := f
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			imports, st := extractImports(f, rc)
-			if len(imports) == 0 && st.Extracted == 0 {
-				return
-			}
-
-			mu.Lock()
-			if st.Extracted > 0 {
-				dg.stats[f.RelPath] = st
-			}
-			if len(imports) > 0 {
-				dg.imports[f.RelPath] = imports
-				for _, imp := range imports {
-					dg.importedBy[imp] = append(dg.importedBy[imp], f.RelPath)
-				}
-			}
-			mu.Unlock()
-		}()
-	}
-
-	wg.Wait()
-	return dg
+	return NewDepGraphFromFacts(root, idx, ScanImportFacts(root, idx.All()))
 }
 
 // NewDepGraphFromCache rebuilds a graph from persisted imports AND their
@@ -206,10 +159,16 @@ func NewDepGraphFromData(imports map[string][]string) *DepGraph {
 		importedBy: make(map[string][]string),
 		stats:      make(map[string]ImportStats),
 	}
+	// Sorted, so a graph resolved from source and the same graph read back from
+	// the cache list edges identically. Callers cap these lists.
 	for src, targets := range imports {
+		sort.Strings(targets)
 		for _, t := range targets {
 			dg.importedBy[t] = append(dg.importedBy[t], src)
 		}
+	}
+	for _, srcs := range dg.importedBy {
+		sort.Strings(srcs)
 	}
 	return dg
 }
@@ -270,37 +229,6 @@ func (dg *DepGraph) ImportCoverage() []LangImportCoverage {
 	return out
 }
 
-// ScanFileImports extracts imports for specific files. Used during incremental refresh.
-func ScanFileImports(root string, files []*scan.FileEntry, idx *FileIndex) map[string][]string {
-	imports, _ := ScanFileImportsWithStats(root, files, idx)
-	return imports
-}
-
-// ScanFileImportsWithStats is ScanFileImports plus the per-file resolution
-// telemetry.
-//
-// The incremental path needs both: ScanFileImports discarded the stats, so a
-// refresh wrote new edges while leaving the old unresolved counts in place, and
-// a file whose imports had started resolving cleanly kept reporting a stale
-// caveat. Stats are returned for every file scanned, including files that
-// produced no edges at all — that is the case the telemetry exists for, since
-// "no edges" and "could not resolve any edges" are otherwise identical.
-func ScanFileImportsWithStats(root string, files []*scan.FileEntry, idx *FileIndex) (map[string][]string, map[string]ImportStats) {
-	rc := newResolveCtx(root, idx)
-	imports := make(map[string][]string)
-	stats := make(map[string]ImportStats)
-	for _, f := range files {
-		found, st := extractImports(f, rc)
-		if len(found) > 0 {
-			imports[f.RelPath] = found
-		}
-		if st.Extracted > 0 {
-			stats[f.RelPath] = st
-		}
-	}
-	return imports, stats
-}
-
 // ─── Resolution context ───────────────────────────────────────────────────────
 
 // resolveCtx carries the repo-wide facts import resolution needs (module paths,
@@ -313,8 +241,9 @@ func ScanFileImportsWithStats(root string, files []*scan.FileEntry, idx *FileInd
 // against the process working directory rather than the scan root, so the same
 // repo produced different graphs depending on where recon was invoked from.
 type resolveCtx struct {
-	root string
-	idx  *FileIndex
+	root  string
+	idx   *FileIndex
+	facts map[string]ImportFacts
 
 	goMods []goModule
 
@@ -346,60 +275,35 @@ type resolveCtx struct {
 
 	phpOnce sync.Once
 	phpPSR4 map[string][]string
+
+	dartOnce sync.Once
+	dartPkg  string
 }
 
 func newResolveCtx(root string, idx *FileIndex) *resolveCtx {
-	rc := &resolveCtx{root: root, idx: idx}
+	return newResolveCtxFromFacts(root, idx, ScanImportFacts(root, idx.All()))
+}
+
+func newResolveCtxFromFacts(root string, idx *FileIndex, facts map[string]ImportFacts) *resolveCtx {
+	rc := &resolveCtx{root: root, idx: idx, facts: facts}
 	rc.goMods = detectGoModules(root, idx)
 	return rc
 }
 
-// langFileScan is one file's contribution to a lazily-built language map.
-type langFileScan[T any] struct {
-	file *scan.FileEntry
-	val  T
-}
-
-// scanLangFilesParallel reads every file of the given language and maps it with
-// fn, concurrently, returning the results in index order so the maps built from
-// them stay deterministic.
-//
-// The language maps touch every file of a language exactly once. Doing that
-// serially inside the sync.Once would stall every resolver goroutine behind a
-// single thread of I/O and parsing.
-func scanLangFilesParallel[T any](rc *resolveCtx, langs []string, fn func(*scan.FileEntry, []byte) T) []langFileScan[T] {
-	wanted := make(map[string]bool, len(langs))
-	for _, l := range langs {
-		wanted[l] = true
-	}
-
-	var files []*scan.FileEntry
+// eachFactsOf calls fn with the facts of every file in the given languages, in
+// path order: where two files declare the same name the first one wins, and that
+// must not depend on the order the walk happened to return them in.
+func (rc *resolveCtx) eachFactsOf(langs []string, fn func(path string, facts ImportFacts)) {
+	var paths []string
 	for _, f := range rc.idx.All() {
-		if wanted[f.Lang] {
-			files = append(files, f)
+		if _, ok := rc.facts[f.RelPath]; ok && slices.Contains(langs, f.Lang) {
+			paths = append(paths, f.RelPath)
 		}
 	}
-
-	out := make([]langFileScan[T], len(files))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0)*2)
-	for i, f := range files {
-		i, f := i, f
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			data, err := os.ReadFile(filepath.Join(rc.root, f.RelPath))
-			if err != nil {
-				return
-			}
-			out[i] = langFileScan[T]{file: f, val: fn(f, data)}
-		}()
+	sort.Strings(paths)
+	for _, p := range paths {
+		fn(p, rc.facts[p])
 	}
-	wg.Wait()
-	return out
 }
 
 // ─── Import extraction regexes ────────────────────────────────────────────────
@@ -463,60 +367,46 @@ var (
 	juliaStringRe = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
 )
 
-func extractImports(f *scan.FileEntry, rc *resolveCtx) ([]string, ImportStats) {
-	fullPath := filepath.Join(rc.root, f.RelPath)
+// resolveImports turns one file's specifiers into edges to local files.
+func resolveImports(f *scan.FileEntry, specs []string, rc *resolveCtx) ([]string, ImportStats) {
 	t := &importTally{lang: f.Lang}
 
 	var out []string
 	switch f.Lang {
 	case "go":
-		out = resolveGoSpecs(importSpecs(fullPath, f.Lang, 150, goRegexSpecs), f.RelPath, rc.goMods, rc.idx, t)
+		out = resolveGoSpecs(specs, f.RelPath, rc.goMods, rc.idx, t)
 	case "javascript", "typescript":
-		out = resolveJSSpecs(importSpecs(fullPath, f.Lang, 150, jsRegexSpecs), f.RelPath, rc, t)
+		out = resolveJSSpecs(specs, f.RelPath, rc, t)
 	case "python":
-		out = resolvePySpecs(pythonImportSpecs(fullPath), f.RelPath, rc, t)
+		out = resolvePySpecs(specs, f.RelPath, rc, t)
 	case "zig":
-		out = resolveZigSpecs(importSpecs(fullPath, f.Lang, 300, noRegexSpecs), f.RelPath, rc.idx, t)
+		out = resolveZigSpecs(specs, f.RelPath, rc.idx, t)
 	case "lua":
-		out = resolveLuaSpecs(importSpecs(fullPath, f.Lang, 150, noRegexSpecs), f.RelPath, rc.idx, t)
+		out = resolveLuaSpecs(specs, f.RelPath, rc.idx, t)
 	case "julia":
-		out = resolveJuliaSpecs(importSpecs(fullPath, f.Lang, 300, noRegexSpecs), f.RelPath, rc.idx, t)
+		out = resolveJuliaSpecs(specs, f.RelPath, rc.idx, t)
 	case "shell":
-		out = resolveShellSpecs(importSpecs(fullPath, f.Lang, 200, noRegexSpecs), f.RelPath, rc.idx, t)
+		out = resolveShellSpecs(specs, f.RelPath, rc.idx, t)
 	case "java", "kotlin":
-		out = resolveJavaSpecs(jvmImportSpecs(fullPath, f.Lang), f.RelPath, f.Lang, rc, t)
+		out = resolveJavaSpecs(specs, f.RelPath, f.Lang, rc, t)
 	case "csharp":
-		out = resolveCSharpSpecs(csharpImportSpecs(fullPath), f.RelPath, rc, t)
+		out = resolveCSharpSpecs(specs, f.RelPath, rc, t)
 	case razorLang:
-		out = resolveRazorSpecs(razorImportSpecs(fullPath), f.RelPath, rc, t)
+		out = resolveRazorSpecs(specs, f.RelPath, rc, t)
 	case "ruby":
-		out = resolveRubySpecs(rubyImportSpecs(fullPath), f.RelPath, rc.idx, t)
+		out = resolveRubySpecs(specs, f.RelPath, rc.idx, t)
 	case "rust":
-		out = resolveRustSpecs(rustImportSpecs(fullPath), f.RelPath, rc.idx, t)
+		out = resolveRustSpecs(specs, f.RelPath, rc.idx, t)
 	case "swift":
-		lines, err := readHeadLines(fullPath, 50)
-		if err != nil {
-			return nil, ImportStats{}
-		}
-		out = resolveSwiftImports(lines, f.RelPath, rc, t)
+		out = resolveSwiftSpecs(specs, f.RelPath, rc, t)
 	case "php":
-		out = resolvePHPSpecs(importSpecs(fullPath, f.Lang, 100, phpRegexSpecs), f.RelPath, rc, t)
+		out = resolvePHPSpecs(specs, f.RelPath, rc, t)
 	case "dart":
-		lines, err := readHeadLines(fullPath, 100)
-		if err != nil {
-			return nil, ImportStats{}
-		}
-		out = resolveDartImports(lines, f.RelPath, rc.root, rc.idx, t)
+		out = resolveDartSpecs(specs, f.RelPath, rc, t)
 	case "scala":
-		out = resolveScalaSpecs(importSpecs(fullPath, f.Lang, 100, scalaRegexSpecs), f.RelPath, rc.idx, t)
+		out = resolveScalaSpecs(specs, f.RelPath, rc.idx, t)
 	case "elixir":
-		// Elixir needs a full file scan — module refs appear anywhere, not just
-		// at the top.
-		lines, err := readAllLines(fullPath)
-		if err != nil {
-			return nil, ImportStats{}
-		}
-		out = resolveElixirImports(lines, f.RelPath, rc, t)
+		out = resolveElixirSpecs(specs, f.RelPath, rc, t)
 	default:
 		return nil, ImportStats{}
 	}
@@ -1686,35 +1576,16 @@ func (rc *resolveCtx) jvmIndex() (pkgFiles, declFiles map[string][]string) {
 		rc.jvmPkg = make(map[string][]string)
 		rc.jvmDecl = make(map[string][]string)
 
-		type jvmFacts struct {
-			pkg   string
-			decls []string
-		}
-		scanned := scanLangFilesParallel(rc, []string{"java", "kotlin"}, func(_ *scan.FileEntry, data []byte) jvmFacts {
-			src := string(data)
-			var facts jvmFacts
-			if m := jvmPackageRe.FindStringSubmatch(src); m != nil {
-				facts.pkg = m[1]
-			}
-			for _, m := range jvmDeclRe.FindAllStringSubmatch(src, -1) {
-				facts.decls = append(facts.decls, m[1])
-			}
-			return facts
-		})
-
-		for _, s := range scanned {
-			if s.file == nil {
-				continue
-			}
-			rc.jvmPkg[s.val.pkg] = append(rc.jvmPkg[s.val.pkg], s.file.RelPath)
-			for _, name := range s.val.decls {
+		rc.eachFactsOf([]string{"java", "kotlin"}, func(path string, facts ImportFacts) {
+			rc.jvmPkg[facts.Package] = append(rc.jvmPkg[facts.Package], path)
+			for _, name := range facts.Decls {
 				key := name
-				if s.val.pkg != "" {
-					key = s.val.pkg + "." + name
+				if facts.Package != "" {
+					key = facts.Package + "." + name
 				}
-				rc.jvmDecl[key] = append(rc.jvmDecl[key], s.file.RelPath)
+				rc.jvmDecl[key] = append(rc.jvmDecl[key], path)
 			}
-		}
+		})
 	})
 	return rc.jvmPkg, rc.jvmDecl
 }
@@ -1834,18 +1705,10 @@ func resolveJVMPackage(pkg string, rc *resolveCtx, add func(string) bool) bool {
 
 // ─── C# ───────────────────────────────────────────────────────────────────────
 
-// csharpImportSpecs returns tagged C# specifiers: "using:<namespace>" for a
+// csharpSpecsFromData returns tagged C# specifiers: "using:<namespace>" for a
 // using directive and "ns:<namespace>" for a namespace the file itself declares.
-func csharpImportSpecs(fullPath string) []string {
-	data, err := os.ReadFile(fullPath)
-	if err != nil {
-		return nil
-	}
-	return csharpSpecsFromData(data)
-}
-
-// csharpSpecsFromData extracts C# specifiers from source bytes, falling back to
-// the line regex when the grammar is unavailable or the parse fails.
+// It falls back to the line regex when the grammar is unavailable or the parse
+// fails.
 func csharpSpecsFromData(data []byte) []string {
 	if specs, ok := csharpSpecsFromSource(data); ok {
 		return specs
@@ -1853,7 +1716,7 @@ func csharpSpecsFromData(data []byte) []string {
 	return csharpRegexSpecs(strings.Split(string(data), "\n"))
 }
 
-// csharpSpecsFromSource is the tree-sitter half of csharpImportSpecs.
+// csharpSpecsFromSource is the tree-sitter half of csharpSpecsFromData.
 func csharpSpecsFromSource(data []byte) ([]string, bool) {
 	if !hasTSImports("csharp") {
 		return nil, false
@@ -1937,12 +1800,6 @@ var csTypeDeclRe = regexp.MustCompile(`(?m)^\s*(?:\[[^\]\n]*\]\s*)*` +
 	`(?:(?:public|internal|private|protected|sealed|abstract|static|partial|readonly|unsafe|new|ref)\s+)*` +
 	`(?:class|record|struct|interface|enum)(?:\s+(?:class|struct))?\s+([A-Za-z_]\w*)`)
 
-// csFileDecls is what one C# file contributes to the repo-wide maps.
-type csFileDecls struct {
-	namespaces []string
-	types      []string
-}
-
 // buildCSharpNamespaces populates the declared-namespace map, the set of tree
 // nodes (every declared namespace plus all its ancestors) and the declared-type
 // maps, once.
@@ -1952,18 +1809,6 @@ func (rc *resolveCtx) buildCSharpNamespaces() {
 		rc.csNSTree = make(map[string]bool)
 		rc.csTypes = make(map[string][]string)
 		rc.csTypeShort = make(map[string][]string)
-		scanned := scanLangFilesParallel(rc, []string{"csharp"}, func(_ *scan.FileEntry, data []byte) csFileDecls {
-			var d csFileDecls
-			for _, spec := range csharpSpecsFromData(data) {
-				if kind, ns := splitSpec(spec, ""); kind == "ns" && ns != "" {
-					d.namespaces = append(d.namespaces, ns)
-				}
-			}
-			for _, m := range csTypeDeclRe.FindAllStringSubmatch(string(data), -1) {
-				d.types = append(d.types, m[1])
-			}
-			return d
-		})
 		addType := func(m map[string][]string, key, path string) {
 			for _, p := range m[key] {
 				if p == path {
@@ -1972,12 +1817,15 @@ func (rc *resolveCtx) buildCSharpNamespaces() {
 			}
 			m[key] = append(m[key], path)
 		}
-		for _, s := range scanned {
-			if s.file == nil {
-				continue
+		rc.eachFactsOf([]string{"csharp"}, func(path string, facts ImportFacts) {
+			var namespaces []string
+			for _, spec := range facts.Specs {
+				if kind, ns := splitSpec(spec, ""); kind == "ns" && ns != "" {
+					namespaces = append(namespaces, ns)
+				}
 			}
-			for _, ns := range s.val.namespaces {
-				rc.csNS[ns] = append(rc.csNS[ns], s.file.RelPath)
+			for _, ns := range namespaces {
+				rc.csNS[ns] = append(rc.csNS[ns], path)
 				for node := ns; node != ""; {
 					rc.csNSTree[node] = true
 					i := strings.LastIndexByte(node, '.')
@@ -1987,16 +1835,16 @@ func (rc *resolveCtx) buildCSharpNamespaces() {
 					node = node[:i]
 				}
 			}
-			for _, name := range s.val.types {
-				addType(rc.csTypeShort, name, s.file.RelPath)
-				if len(s.val.namespaces) == 0 {
-					addType(rc.csTypes, name, s.file.RelPath) // global namespace
+			for _, name := range facts.Decls {
+				addType(rc.csTypeShort, name, path)
+				if len(namespaces) == 0 {
+					addType(rc.csTypes, name, path) // global namespace
 				}
-				for _, ns := range s.val.namespaces {
-					addType(rc.csTypes, ns+"."+name, s.file.RelPath)
+				for _, ns := range namespaces {
+					addType(rc.csTypes, ns+"."+name, path)
 				}
 			}
-		}
+		})
 	})
 }
 
@@ -2546,28 +2394,21 @@ func isPHPBuiltinNamespace(fqcn string) bool {
 
 // ─── Dart ─────────────────────────────────────────────────────────────────────
 
-// resolveDartImports resolves Dart import/export statements to local file paths.
+// resolveDartSpecs resolves Dart import/export statements to local file paths.
 // Dart imports use either:
 //   - 'package:myapp/models/user.dart' → maps to lib/models/user.dart
 //   - 'relative/path.dart' → relative to current file
 //   - 'dart:core' → SDK, skipped
-func resolveDartImports(lines []string, filePath string, root string, idx *FileIndex, t *importTally) []string {
+func resolveDartSpecs(specs []string, filePath string, rc *resolveCtx, t *importTally) []string {
 	dir := filepath.Dir(filePath)
-	pkgName := detectDartPackageName(root)
+	rc.dartOnce.Do(func() { rc.dartPkg = detectDartPackageName(rc.root) })
+	pkgName := rc.dartPkg
+	t.extract(len(specs))
 
 	seen := make(map[string]bool)
 	var resolved []string
-	count := 0
 
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		m := dartImportRe.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		imp := m[1]
-		count++
-
+	for _, imp := range specs {
 		// Skip SDK imports
 		if strings.HasPrefix(imp, "dart:") {
 			t.skip()
@@ -2596,7 +2437,7 @@ func resolveDartImports(lines []string, filePath string, root string, idx *FileI
 			target = filepath.Clean(filepath.Join(dir, imp))
 		}
 
-		if target == "" || !idx.Exists(target) {
+		if target == "" || !rc.idx.Exists(target) {
 			t.miss(imp)
 			continue
 		}
@@ -2606,8 +2447,18 @@ func resolveDartImports(lines []string, filePath string, root string, idx *FileI
 			resolved = append(resolved, target)
 		}
 	}
-	t.extract(count)
 	return resolved
+}
+
+// dartSpecs extracts import/export URIs.
+func dartSpecs(lines []string) []string {
+	var specs []string
+	for _, line := range lines {
+		if m := dartImportRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			specs = append(specs, m[1])
+		}
+	}
+	return specs
 }
 
 // detectDartPackageName reads the package name from pubspec.yaml.
@@ -2794,14 +2645,34 @@ func stripElixirNonCode(lines []string) []string {
 	return out
 }
 
-// resolveElixirImports finds module references in an Elixir file and resolves
-// them to file paths. Elixir modules are referenced by name (e.g.,
+// resolveElixirSpecs resolves an Elixir file's module references to file paths. Elixir modules are referenced by name (e.g.,
 // QuotePilot.Notifications.Providers.Twilio) and map to file paths by reading
 // the defmodule of every source file.
-func resolveElixirImports(lines []string, filePath string, rc *resolveCtx, t *importTally) []string {
+func resolveElixirSpecs(specs []string, filePath string, rc *resolveCtx, t *importTally) []string {
+	t.extract(len(specs))
 	modToFile := rc.elixirModules()
 
-	// Find the module defined in this file so we don't self-reference.
+	seen := make(map[string]bool)
+	var resolved []string
+	for _, mod := range specs {
+		target, ok := modToFile[mod]
+		if !ok {
+			t.skip() // a dependency or stdlib module (Ecto.Query, …)
+			continue
+		}
+		t.hit()
+		if target == filePath || seen[target] {
+			continue
+		}
+		seen[target] = true
+		resolved = append(resolved, target)
+	}
+	return resolved
+}
+
+// elixirSpecs returns the distinct modules an Elixir file refers to, other than
+// the one it defines.
+func elixirSpecs(lines []string) []string {
 	selfModule := ""
 	code := stripElixirNonCode(lines)
 	for _, line := range code {
@@ -2816,33 +2687,17 @@ func resolveElixirImports(lines []string, filePath string, rc *resolveCtx, t *im
 	}
 
 	seen := make(map[string]bool)
-	seenMod := make(map[string]bool)
-	var resolved []string
-	refs := 0
-
+	var specs []string
 	for _, line := range code {
 		for _, m := range exModuleRef.FindAllString(line, -1) {
-			if m == selfModule || seenMod[m] {
+			if m == selfModule || seen[m] {
 				continue
 			}
-			seenMod[m] = true
-			refs++
-
-			target, ok := modToFile[m]
-			if !ok {
-				t.skip() // a dependency or stdlib module (Ecto.Query, …)
-				continue
-			}
-			t.hit()
-			if target == filePath || seen[target] {
-				continue
-			}
-			seen[target] = true
-			resolved = append(resolved, target)
+			seen[m] = true
+			specs = append(specs, m)
 		}
 	}
-	t.extract(refs)
-	return resolved
+	return specs
 }
 
 // elixirModules maps Elixir module names to file paths, built once per repo by
@@ -2850,20 +2705,14 @@ func resolveElixirImports(lines []string, filePath string, rc *resolveCtx, t *im
 func (rc *resolveCtx) elixirModules() map[string]string {
 	rc.exOnce.Do(func() {
 		rc.exMods = make(map[string]string)
-		// Files are read relative to the scan root, not the process working
-		// directory — otherwise the same repo yields a different graph
-		// depending on where recon was invoked from.
-		scanned := scanLangFilesParallel(rc, []string{"elixir"}, func(_ *scan.FileEntry, data []byte) string {
-			return parseDefmodule(data)
+		rc.eachFactsOf([]string{"elixir"}, func(path string, facts ImportFacts) {
+			if facts.Package == "" {
+				return
+			}
+			if _, exists := rc.exMods[facts.Package]; !exists {
+				rc.exMods[facts.Package] = path
+			}
 		})
-		for _, s := range scanned {
-			if s.file == nil || s.val == "" {
-				continue
-			}
-			if _, exists := rc.exMods[s.val]; !exists {
-				rc.exMods[s.val] = s.file.RelPath
-			}
-		}
 	})
 	return rc.exMods
 }
@@ -2911,19 +2760,9 @@ var swiftSystemFrameworks = map[string]bool{
 	"os": true, "Swift": true, "SwiftData": true, "Observation": true,
 }
 
-// resolveSwiftImports resolves Swift import statements to local source files.
+// resolveSwiftSpecs resolves Swift import statements to local source files.
 // It maps cross-module dependencies in Swift Package Manager projects.
-func resolveSwiftImports(lines []string, filePath string, rc *resolveCtx, t *importTally) []string {
-	// Collect imported module names
-	var moduleNames []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		m := swiftImportRe.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		moduleNames = append(moduleNames, m[1])
-	}
+func resolveSwiftSpecs(moduleNames []string, filePath string, rc *resolveCtx, t *importTally) []string {
 	t.extract(len(moduleNames))
 	if len(moduleNames) == 0 {
 		return nil
@@ -2963,6 +2802,17 @@ func resolveSwiftImports(lines []string, filePath string, rc *resolveCtx, t *imp
 		}
 	}
 	return resolved
+}
+
+// swiftSpecs extracts imported module names.
+func swiftSpecs(lines []string) []string {
+	var specs []string
+	for _, line := range lines {
+		if m := swiftImportRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			specs = append(specs, m[1])
+		}
+	}
+	return specs
 }
 
 // swiftTargetMap discovers local Swift package targets and maps their names to
