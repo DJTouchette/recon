@@ -1,148 +1,147 @@
 # Recon
 
-Fast, deterministic repo intelligence. No AI, no network, no guessing — just static analysis that finishes in seconds.
+Recon indexes a repository's structure and history: which files import which, which tests cover what, what changes together, and what is risky to touch. It uses static analysis and git only. There is no model and no network access.
 
-Your AI coding agent spends a lot of time running raw `grep` and hoping it stumbles onto the right file. Recon replaces that with real answers: who imports this, what tests cover it, which files always change together, where the scary high-risk code lives. Every result is reproducible and requires nothing but the repo itself.
+Its main job is to be the index underneath two other tools:
 
-Recon is the codebase-intelligence layer of the [Rivet](https://github.com/djtouchette/rivet) ecosystem. It runs standalone as a CLI, and Rivet embeds it to feed its MCP tools and context system with deterministic facts.
+- **[Witness](https://github.com/djtouchette/witness)** uses the import graph, test map and git history to pick the tests a change needs.
+- **[Rivet](https://github.com/djtouchette/rivet)** uses it to generate each domain's structure section and to collect context docs written in the code.
 
-## What It Does
+Both use Recon as a Go library, so you don't need to install it to use them. The `recon` CLI exposes the same index for inspection, along with [code search](#search).
 
-- **Dependency graph** — import resolution and reverse lookups across 14 languages (`imports of` / `imported by`)
-- **Symbol search** — functions, types, classes, methods, parsed from a real grammar (tree-sitter) where available, with regex fallback elsewhere
-- **Call graph** — `callers` finds every site that references a symbol, resolved against its definitions via the import graph (tree-sitter, for Go, JS/TS, Python, C#, Java, Rust, Ruby, PHP, Lua, Shell, Julia, Zig)
-- **Co-change history** — files that always change together, mined from git log
-- **Hotspot detection** — high fan-in × high churn = the code that's risky to touch
-- **Enriched grep** — full regex matching (RE2) with smart-case, every match classified as a definition, reference, test, or comment
-- **File context** — preview, fan-in/fan-out, churn, ownership (CODEOWNERS), nearby configs
-- **Test mapping** — which tests cover which source files, with "no rules for this language" reported separately from "no test found"
-- **Project overview** — languages, entrypoints, structure, and frameworks that are actually evidenced (a curated rule matching a dependency, a config file, or a source marker) rather than a dump of every manifest entry
+## What's in the index
 
-## Quick Start
+| Data | Source |
+|------|--------|
+| Imports and imported-by, per file | Parsed imports, resolved to files in the repo |
+| Tests for a source file | Naming conventions, imports and test directories |
+| Churn, and files that change together | `git log` |
+| Hotspots | Fan-in × churn |
+| Symbols and call sites | Parsed declarations and references |
+| Owners | `CODEOWNERS` |
+| Context docs | `rivet:context` comments and `.context/` files |
+
+Recon also records what it could not work out: files that failed to parse, imports it could not resolve, and languages it has no test rules for. Witness needs this to tell "no tests cover this file" apart from "I couldn't see this file".
+
+## Freshness
+
+The index lives in `.recon/recon.db` (SQLite). The first run scans the whole repo. Every later run checks for changes first and updates the index.
+
+**A refreshed index matches one built from scratch.** Recon stores the raw imports of each file and, whenever anything changed, re-resolves every edge from them. Only changed files are parsed again. So adding a file, deleting one, renaming one, or editing `go.mod` or `tsconfig.json` also corrects the edges of files that weren't touched. `pkg/recon/refresh_equiv_test.go` compares refreshed and cold indexes across these cases.
+
+`recon rebuild` forces a full scan. Add `.recon/` to your `.gitignore`.
+
+## Install
 
 ```bash
-# Install
 go install github.com/djtouchette/recon/cmd/recon@latest
-
-# From your project root
-recon overview              # what is this project?
-recon search "PaymentService"
-recon related internal/orders/handler.go
-recon hotspots --human      # what's risky to change?
 ```
 
-The first run scans the repo and builds a cache; subsequent runs are incremental.
+This needs Go 1.25+ and a C compiler, because the tree-sitter parsers use CGo.
 
 ## Commands
 
-All commands emit JSON by default (built to be consumed by tools). Add `--human` for readable output.
+Output is JSON. Add `--human` for readable text.
 
-| Command | What it does |
-|---------|-------------|
-| `recon overview` | Project structure, languages, frameworks, entrypoints |
-| `recon search <query>` | Unified search across symbols, paths, and content. Start here. |
-| `recon grep <pattern>` | Enriched regex grep with definition/reference/test/comment classification (`--type`); smart-case by default (`-i`/`-s` to override) |
-| `recon related <path>` | Files related to a path (imports, co-change, naming, test pairs) |
-| `recon symbols [query]` | Search or list functions, types, classes. `file:<path>` lists a file's symbols |
-| `recon callers <name>` | Where a symbol is defined and every call site that references it |
-| `recon context <path>` | File preview, fan-in/fan-out, churn, ownership, nearby configs |
-| `recon hotspots` | Top files ranked by risk (fan-in × churn) |
-| `recon tests <path>` | Find test files for a source file |
-| `recon changes` | Recent git change summary (`--since 2w`) |
-| `recon docs [query]` | Context docs from `rivet:context` comments and `.context/` sidecar markdown. `file:<path>` or `symbol:<Name>` to filter |
-| `recon refresh` | Incremental cache update |
-| `recon rebuild` | Full rescan from scratch |
-| `recon version` | Version info |
+**Structure and history**
 
-### Global flags
+| Command | Shows |
+|---------|-------|
+| `recon overview` | Languages, frameworks, entrypoints and layout |
+| `recon related <path>` | Files linked by imports, co-change, naming or tests |
+| `recon tests <path>` | Tests for a source file |
+| `recon context <path>` | Preview, fan-in and fan-out, churn, owners, nearby configs, context docs |
+| `recon hotspots` | The riskiest files to change |
+| `recon changes --since 2w` | Recent changes from git |
+| `recon docs [query]` | Context docs found in the code (`file:<path>` or `symbol:<Name>` to filter) |
 
-| Flag | Description |
-|------|-------------|
-| `--root <path>` | Repo root (default: current directory) |
-| `--cache-dir <path>` | Cache directory (default: `<root>/.recon/`) |
-| `--human` | Human-readable output instead of JSON |
-| `-n, --max <n>` | Limit number of results |
+**Index**
 
-## Context Docs in Code
+| Command | Does |
+|---------|------|
+| `recon refresh` | Updates the index now |
+| `recon rebuild` | Rescans everything |
+| `recon version` | Prints the version |
 
-Recon can index context notes that live in the code itself, in two forms:
+**Global flags:** `--root <path>` (default: current directory), `--cache-dir <path>` (default: `<root>/.recon/`), `--human`.
 
-**Marked comments** — any comment whose first line starts with `rivet:context` becomes a context doc. A comment directly above a declaration attaches to that symbol automatically; `rivet:context(SymbolName)` attaches explicitly from anywhere in the file; otherwise the doc attaches to the file. Works with line and block comments across 25+ languages.
+### Search
+
+Search is a secondary feature. Coding agents already search code well, and neither Witness nor Rivet depends on it. It is useful when you want results that know about definitions, references and tests.
+
+| Command | Finds |
+|---------|-------|
+| `recon search <query>` | Symbols, paths and file previews together |
+| `recon grep <pattern>` | Regex matches (RE2), each marked definition, reference, test or comment. `--type` filters by that mark. Smart-case unless you pass `-i` or `-s` |
+| `recon symbols [query]` | Functions, types and classes (`file:<path>` lists one file's) |
+| `recon callers <name>` | A symbol's definitions and the places that reference it |
+
+## Context docs in code
+
+Notes can live next to the code they describe. Rivet includes them in its context recommendations.
+
+A comment starting with `rivet:context` attaches to the declaration below it. Use `rivet:context(SymbolName)` to name the symbol explicitly. Otherwise the note belongs to the file.
 
 ```go
 // rivet:context
-// Never call this inside a transaction — the retry
+// Never call this inside a transaction. The retry
 // scheduler owns rollback.
 func ProcessPayment(o Order) error {
 ```
 
-```python
-# rivet:context: Cron must never run on Tuesdays (billing close).
-def run_billing():
-```
-
-**Sidecar markdown** — a `.context/` folder next to your code holds one markdown file per source file, matched by name: `.context/handler.md` attaches to `handler.go` (or any `handler.*` code file); `.context/handler.go.md` attaches to exactly `handler.go`.
+A `.context/` folder holds longer notes, matched to source files by name:
 
 ```
 src/orders/
   handler.go
   .context/
-    handler.md      ← context doc for handler.go
+    handler.md      # attaches to handler.go
 ```
 
-Query with `recon docs`, `recon docs file:src/orders/handler.go`, or `recon docs symbol:ProcessPayment`. Docs also appear in `recon context <path>` output. [Rivet](https://github.com/djtouchette/rivet) folds them into its context recommendation engine automatically.
+Use `handler.go.md` when several files share the name `handler`.
 
-Where a tree-sitter grammar is available the doc scanner reads comments from the parse tree, so a marker inside a string literal is not mistaken for a doc, and a marker in a comment trailing real code is still picked up. Languages on the regex fallback use a line scanner, which can be fooled by a marker inside a multi-line string. An explicit `rivet:context(Name)` is checked against the symbols recon indexed for that same file: if the name is not there, the note is kept as a file-level doc rather than asserting a symbol that `recon symbols` would say does not exist.
+## Languages
 
-## Language Support
+| | Languages |
+|---|---|
+| Symbols, parsed with tree-sitter | C, C++, C#, Go, Java, JavaScript, Julia, Kotlin, Lua, PHP, Python, Ruby, Rust, Scala, Shell, TypeScript, Zig |
+| Symbols, matched with regexes | Dart, Elixir, Swift |
+| Imports, parsed with tree-sitter | All of the tree-sitter list except C and C++ |
 
-Symbol and import analysis covers **Go, JavaScript/TypeScript, Python, Java, Kotlin, C#, Ruby, Rust, PHP, Dart, Scala, Swift, Elixir** — with language-aware resolution (Go modules, JS relative paths + `node_modules`, Java/Kotlin namespaces, C# namespaces, PHP/Composer PSR-4, Dart packages, Swift SPM targets, and more). File classification recognizes 50+ extensions across source, test, config, generated, docs, and assets.
+Import resolution follows each language's own rules, such as Go modules, TypeScript path aliases, C# namespaces and PSR-4.
 
-Symbol extraction uses **tree-sitter** grammars (real parsing — no false matches from strings or comments, accurate multi-line signatures) for **Go, Python, JavaScript, TypeScript, Rust, Ruby, Java, C#, PHP, Scala, Kotlin, C, C++, Lua, Shell/Bash, Julia, and Zig**, and falls back to fast regex patterns for **Swift, Dart, and Elixir** (whose grammars aren't usable as Go modules). Each grammar's symbol query lives in `internal/index/queries/<lang>.scm`, so adding or tuning a language is just editing a query file.
+Static analysis has limits. Links made at runtime, such as reflection, dependency injection by scanning, HTTP calls or shared database tables, do not appear in the graph.
 
-Import extraction uses **tree-sitter** for **JavaScript, TypeScript, Python, Go, Java, Kotlin, C#, PHP, Scala, Ruby, Rust, Lua, Julia, Zig, and Shell** (queries in `internal/index/queries/imports/`), which correctly handles multi-line imports, `export … from` re-exports, and never picks up imports hiding in comments or strings; the per-language resolution to local files (Go module paths, PSR-4, Ruby `require`/`require_relative`, Rust `use`/`mod` crate paths, Zig `@import`, etc.) is hand-written and unchanged.
-
-## How It Works
-
-```
-recon scan
-  → walk the tree (gitignore-aware), classify every file by language and role
-  → build the dependency graph (imports / imported-by)
-  → extract symbols, map tests to sources, parse CODEOWNERS
-  → mine git log for churn and co-change
-  → compute fan-in / fan-out / hotspot scores
-  → persist everything to .recon/recon.db (SQLite)
-```
-
-Subsequent runs check the git HEAD and key manifest files (`go.mod`, `package.json`, `Cargo.toml`, …). If nothing relevant changed, results come straight from cache; otherwise only the changed files are re-parsed.
-
-The compiled binary, the `bin/` dir, and the `.recon/` cache are all gitignored — nothing recon produces needs to be committed.
-
-## Library Use
-
-Recon's analysis is available as a Go package (`github.com/djtouchette/recon/pkg/recon`) so tools like Rivet can embed it in-process:
+## Go library
 
 ```go
-r, _ := recon.New(".")
+r, err := recon.New(".") // opens the index and refreshes it
+if err != nil {
+	return err
+}
 defer r.Close()
 
-hot, _ := r.Hotspots(10)
-rel, _ := r.Related("internal/orders/handler.go")
+importers := r.ImportedBy("internal/orders/handler.go")
+tests, err := r.Tests("internal/orders/handler.go", 20)
+hot, err := r.Hotspots(10)
 ```
 
-The CLI command tree is also importable (`github.com/djtouchette/recon/cmd/recon/cli`) for embedding the full command set into another binary.
+The package is `github.com/djtouchette/recon/pkg/recon`. `recon.WithCacheDir` moves the index elsewhere. `IncludeDeleted` lets you query files that no longer exist, using their last committed content; Witness uses it to find the tests for a deleted file.
 
-## Building
+To add the CLI to another cobra program, use `embedded.NewCommand(version)` from `pkg/embedded`.
+
+## Development
 
 ```bash
-make build       # build to bin/recon
-make test        # run tests
-make bench       # benchmarks
-make lint        # golangci-lint
-make clean       # remove bin/ and .recon/
+make build   # bin/recon
+make test
+make bench
+make lint    # needs golangci-lint
 ```
 
-Requires Go 1.25+ and a C compiler (tree-sitter uses CGo, so builds need `CGO_ENABLED=1` and a working `cc`/`gcc`).
+Each language's tree-sitter queries are in `internal/index/queries/`.
+
+Witness and Rivet pin a Recon version in their `go.mod`, so a change here reaches them only when those pins move: Witness first, then Rivet.
 
 ## License
 
