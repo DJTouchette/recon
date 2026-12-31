@@ -1,0 +1,35 @@
+name: Cut release
+
+# The button that releases without a terminal: Actions, Cut release, Run
+# workflow. It tags the newest commit of the default branch, and refuses unless CI
+# is green on that commit. See scripts/cut-release.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release
+        required: true
+        default: v0.13.3
+
+concurrency:
+  group: cut-release
+
+permissions: {}
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the tag
+      actions: read # CI
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check, then tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -o pipefail
+          scripts/cut-release.sh | tee -a "$GITHUB_STEP_SUMMARY"
